@@ -54,3 +54,56 @@ struct test_pointwise_multi_out : verify_program<test_pointwise_multi_out>
         return p;
     }
 };
+
+struct test_pointwise_multi_out_mixed_type : verify_program<test_pointwise_multi_out_mixed_type>
+{
+    migraphx::program create_program() const
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape s{migraphx::shape::float_type, {32, 64}};
+        auto z1  = mm->add_parameter("z1", s);
+        auto z2  = mm->add_parameter("z2", s);
+        auto* pm = p.create_module("pointwise");
+        {
+            auto x1  = pm->add_parameter("x1", {migraphx::shape::float_type});
+            auto x2  = pm->add_parameter("x2", {migraphx::shape::float_type});
+            auto add = pm->add_instruction(migraphx::make_op("add"), x1, x2);
+            auto mul = pm->add_instruction(migraphx::make_op("mul"), x1, x2);
+            auto sub = pm->add_instruction(migraphx::make_op("sub"), x1, x2);
+            auto q0  = pm->add_instruction(
+                migraphx::make_op(
+                    "convert", {{"target_type", migraphx::to_value(migraphx::shape::int8_type)}}),
+                add);
+            auto q1 = pm->add_instruction(
+                migraphx::make_op(
+                    "convert", {{"target_type", migraphx::to_value(migraphx::shape::int8_type)}}),
+                mul);
+            pm->add_return({q0, q1, sub});
+        }
+        pm->set_bypass();
+        auto pw = mm->add_instruction(migraphx::make_op("pointwise"), {z1, z2}, {pm});
+        auto e0 = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), pw);
+        auto e1 = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), pw);
+        auto e2 = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 2}}), pw);
+        auto f0 = mm->add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::float_type)}}),
+            e0);
+        auto f1 = mm->add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::float_type)}}),
+            e1);
+        auto scale    = mm->add_literal(1000.0f);
+        auto scale_mb = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {32, 64}}}), scale);
+        auto o0 = mm->add_instruction(migraphx::make_op("add"),
+                                      mm->add_instruction(migraphx::make_op("mul"), f0, scale_mb),
+                                      f1);
+        auto o1 = mm->add_instruction(migraphx::make_op("add"),
+                                      mm->add_instruction(migraphx::make_op("mul"), f1, scale_mb),
+                                      e2);
+        mm->add_return({o0, o1, e2});
+        return p;
+    }
+};

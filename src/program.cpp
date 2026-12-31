@@ -581,11 +581,59 @@ static bool is_compatible_shape(const shape& actual, const shape& expected)
 }
 #endif
 
+// The results of one module evaluation. Only the instructions of the module being evaluated are
+// written, instructions of the enclosing modules are read through `outer`. Nested evaluations
+// therefore share no mutable state, so an operator can evaluate its submodules concurrently
+// (op::pointwise evaluates its module once per element with par_for).
+struct eval_results
+{
+#if MIGRAPHX_HAS_PMR
+    eval_results(std::size_t n, const eval_results* p)
+        : outer(p),
+          buffer(n * (sizeof(instruction_ref) + sizeof(argument)) * 4),
+          resource(buffer.data(), buffer.size(), std::pmr::null_memory_resource()),
+          values(&resource)
+    {
+        values.reserve(n);
+    }
+
+    const eval_results* outer;
+    std::vector<char> buffer;
+    std::pmr::monotonic_buffer_resource resource;
+    pmr::unordered_map<instruction_ref, argument> values;
+#else
+    eval_results(std::size_t n, const eval_results* p) : outer(p) { values.reserve(n); }
+
+    const eval_results* outer;
+    pmr::unordered_map<instruction_ref, argument> values;
+#endif
+
+    const argument* find(instruction_ref ins) const
+    {
+        auto it = values.find(ins);
+        if(it != values.end())
+            return &it->second;
+        return outer != nullptr ? outer->find(ins) : nullptr;
+    }
+
+    const argument& at(instruction_ref ins) const
+    {
+        const auto* result = find(ins);
+        assert(result != nullptr);
+        return *result;
+    }
+
+    void insert_or_assign(instruction_ref ins, argument arg)
+    {
+        values.insert_or_assign(ins, std::move(arg));
+    }
+};
+
 template <class F>
 static std::vector<argument> generic_eval(const module* mod,
                                           std::vector<context>& ctx,
                                           const std::unordered_map<std::string, argument>& params,
-                                          pmr::unordered_map<instruction_ref, argument>& results,
+                                          eval_results& results,
                                           F trace)
 {
     assert(mod->validate() == mod->end());
@@ -593,12 +641,7 @@ static std::vector<argument> generic_eval(const module* mod,
     values.reserve(16);
     for(auto ins : iterator_for(*mod))
     {
-        assert(mod->name() != "main" or results.find(ins) == results.end());
-#ifndef NDEBUG
-        // emplace allocates a node even when the key exists, and the monotonic buffer never
-        // reclaims it, so a loop body evaluated many times would run out of the fixed buffer
-        results.try_emplace(ins);
-#endif
+        assert(mod->name() != "main" or results.find(ins) == nullptr);
         const auto& name = ins->name();
         auto guard       = on_scope_fail([&]() noexcept { log_debug_symbols_on_exception(*ins); });
         if(name == "@literal")
@@ -641,25 +684,22 @@ static std::vector<argument> generic_eval(const module* mod,
             std::transform(ins->inputs().begin(),
                            ins->inputs().end(),
                            std::back_inserter(prog_outputs),
-                           [&](instruction_ref i) {
-                               assert(results.find(i) != results.end());
-                               return results[i];
-                           });
+                           [&](instruction_ref i) { return results.at(i); });
 
             return prog_outputs;
         }
         else
         {
             values.resize(ins->inputs().size());
-            std::transform(
-                ins->inputs().begin(), ins->inputs().end(), values.begin(), [&](instruction_ref i) {
-                    assert(results.find(i) != results.end());
-                    return results[i];
-                });
+            std::transform(ins->inputs().begin(),
+                           ins->inputs().end(),
+                           values.begin(),
+                           [&](instruction_ref i) { return results.at(i); });
             const auto& mod_args = ins->module_inputs();
             auto module_eval     = [&](module_ref smod,
-                                       const std::unordered_map<std::string, argument>& inputs) {
-                return generic_eval(smod, ctx, inputs, results, trace);
+                                   const std::unordered_map<std::string, argument>& inputs) {
+                eval_results sub_results(smod->size(), &results);
+                return generic_eval(smod, ctx, inputs, sub_results, trace);
             };
 
             results.insert_or_assign(
@@ -673,7 +713,6 @@ static std::vector<argument> generic_eval(const module* mod,
                         ctx[ins->get_target_id()], ins->get_shape(), values, mod_args, module_eval);
                 }));
         }
-        assert(results.find(ins) != results.end());
         assert(is_compatible_shape(results.at(ins).get_shape(), ins->get_shape()));
     }
     return {results.at(std::prev(mod->end()))};
@@ -686,16 +725,7 @@ static std::vector<argument> generic_eval(const program& p,
                                           F trace)
 {
     const module* mm = p.get_main_module();
-#if MIGRAPHX_HAS_PMR
-    std::size_t n = p.total_instructions();
-    std::vector<char> buffer(n * (sizeof(instruction_ref) + sizeof(argument)) * 4);
-    std::pmr::monotonic_buffer_resource bres(
-        buffer.data(), buffer.size(), std::pmr::null_memory_resource());
-    pmr::unordered_map<instruction_ref, argument> results(&bres);
-    results.reserve(n);
-#else
-    pmr::unordered_map<instruction_ref, argument> results;
-#endif
+    eval_results results(mm->size(), nullptr);
     return generic_eval(mm, ctx, params, results, trace);
 }
 
